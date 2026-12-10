@@ -159,3 +159,27 @@ Swfit BRT route icons from: https://commons.wikimedia.org/wiki/Category:Swift_Bu
 RapidRide route icons from: https://commons.wikimedia.org/wiki/Category:RapidRide_icons
 
 Seattle Streetcar icon from: https://commons.wikimedia.org/wiki/File:Seattle_Streetcar_symbol.svg
+
+## Fork additions: tap any card (ORCA, credit card, blank tag)
+
+This fork lets the board respond to cards that don't carry an NDEF stop record,
+such as an ORCA (DESFire) card. Taps are matched against `cards.txt`
+(default `/init/efad/mp_sd/cards.txt`, override with `BOARD_CARDS`), which is
+re-read on every tap:
+
+```
+# <card UID hex, or * for any card>=Name on screen:stop_id stop_id ...
+04AABBCCDDEEFF=Westlake:40_1108 40_1121 1_26680
+*=Westlake:40_1108 40_1121 1_26680
+```
+
+The card UID is printed to `log_board.txt` (`card uid ...` / `card payload hex ...`) when you tap.
+NTAG stickers with a text record still work as before.
+
+Other changes:
+- Idle screen shows "Tap your ORCA card"; it returns there and stops polling the API
+  `BOARD_ACTIVE_MIN` minutes (default 10) after the last tap.
+- OBA requests back off for up to ~10 s, which helps with the rate-limited `TEST` key.
+- An empty NTAG no longer panics the NFC thread.
+- On the PM3, launch with `systemd-run` (not `nohup`/`setsid` from an SSH session),
+  because sshd runs per-connection units that kill leftover processes.

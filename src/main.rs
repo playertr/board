@@ -45,6 +45,7 @@ export component MainUI inherits Window {
     in-out property <string> current_time;
     in-out property <string> stop_name;
     in-out property <bool> show_loading_screen;
+    in-out property <bool> show_logo;
 
     background: black;
     width: 800px;
@@ -55,13 +56,28 @@ export component MainUI inherits Window {
         height: 480px;
         background: black;
         visible: show_loading_screen;
-        
-        Text {
-            text: stop_name;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            color: white;
-            font-size: 40px;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 36px;
+            HorizontalLayout {
+                alignment: center;
+                visible: show_logo;
+                height: show_logo ? 264px : 0px;
+                Image {
+                    source: @image-url("orca.svg");
+                    width: 440px;
+                    height: 264px;
+                    image-fit: contain;
+                }
+            }
+            Text {
+                text: stop_name;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                color: white;
+                font-size: 40px;
+            }
         }
     }
 
@@ -194,6 +210,15 @@ struct State {
     raw_arrivals: RefCell<Vec<Arrival>>,
     clock_offset_ms: Cell<i64>,
     arrivals_model: Rc<VecModel<ArrivalData>>,
+    // Show departures (and poll the API) only until this instant after a tap.
+    active_until: Cell<Option<Instant>>,
+}
+
+const IDLE_TEXT: &str = "Tap your ORCA card";
+
+fn active_duration() -> Duration {
+    let min = std::env::var("BOARD_ACTIVE_MIN").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(10);
+    Duration::from_secs(min * 60)
 }
 
 async fn fetch_arrivals(state: &State) {
@@ -288,12 +313,14 @@ fn main() {
         raw_arrivals: RefCell::new(Vec::new()),
         clock_offset_ms: Cell::new(0),
         arrivals_model,
+        active_until: Cell::new(None),
     });
 
     state.main_ui.set_show_loading_screen(true);
+    state.main_ui.set_show_logo(true);
 
     #[cfg(feature = "proxmobil3")]
-    state.main_ui.set_stop_name("Scan station NFC or QR to start".into());
+    state.main_ui.set_stop_name(IDLE_TEXT.into());
 
     #[cfg(feature = "desktop")]
     state.main_ui.set_stop_name("Set stop from command line".into());
@@ -308,6 +335,16 @@ fn main() {
                 state.main_ui.set_current_time(now.format("%H:%M:%S").to_string().into());
                 if tick % 10 == 0 {
                     refresh_display(&state);
+                }
+                // Idle timeout: go back to the tap prompt and stop polling the API.
+                if let Some(until) = state.active_until.get() {
+                    if Instant::now() > until {
+                        state.active_until.set(None);
+                        state.stop_ids.borrow_mut().clear();
+                        state.main_ui.set_stop_name(IDLE_TEXT.into());
+                        state.main_ui.set_show_logo(true);
+                        state.main_ui.set_show_loading_screen(true);
+                    }
                 }
                 tick = tick.wrapping_add(1);
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -324,8 +361,10 @@ fn main() {
         let state = state.clone();
         slint::spawn_local(async move {
             loop {
-                fetch_arrivals(&state).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
+                if state.active_until.get().is_some() {
+                    fetch_arrivals(&state).await;
+                }
             }
         })
         .unwrap();
@@ -368,9 +407,9 @@ fn main() {
     #[cfg(feature = "proxmobil3")]
     thread::spawn(move || {
         use feigctrl::Feig;
-        use feigctrl::{Message::{UltralightCommand, ProxCardFunction, Status}, MessageReply::{UltralightReply, Heartbeat}};
+        use feigctrl::{Message::{UltralightCommand, ProxCardFunction, Status}, MessageReply::{UltralightReply, Heartbeat, UnhandledCard, DESFireRead}};
         use feigctrl::ULSubcommand::{Read};
-        use feigctrl::ULSubcommandReply::{CardEnteredField, ReadReply};
+        use feigctrl::ULSubcommandReply::{CardEnteredField, ReadReply, OperationError};
         use feigctrl::{NTAG, NTAGPayload};
         log(&mut log_file, startup_time, "Begin NFC thread".to_string());
         
@@ -388,14 +427,33 @@ fn main() {
                     log(&mut log_file, startup_time, "nfc.receive() failed".to_string());
                     break;
                 };
+                if !matches!(res, Heartbeat(_)) {
+                    log(&mut log_file, startup_time, format!("nfc msg: {res:?}"));
+                }
                 match res {
+                    UnhandledCard(_, ref data) | DESFireRead(ref data) => {
+                        // ORCA (DESFire) cards land here. Match configured UIDs anywhere in the payload.
+                        let h = hex(data);
+                        log(&mut log_file, startup_time, format!("card payload hex {h}"));
+                        if let Some(info) = lookup_card(&h, true) {
+                            log(&mut log_file, startup_time, format!("card matched -> {}", info.0));
+                            let _ = tx2.send(info);
+                        }
+                    }
                     Heartbeat(_) => {
                         // Keeps reader alive
                         nfc.send(Status).ok().unwrap();
                     }
                     UltralightReply(reply) => {
                         match reply {
-                            CardEnteredField(_) => {
+                            CardEnteredField(ref uid) => {
+                                let h = hex(uid);
+                                log(&mut log_file, startup_time, format!("card uid {h}"));
+                                if let Some(info) = lookup_card(&h, false) {
+                                    log(&mut log_file, startup_time, format!("card matched -> {}", info.0));
+                                    let _ = tx2.send(info);
+                                    continue;
+                                }
                                 // Ask for card data
                                 nfc.send(UltralightCommand(Read{start_page: 0, num_pages: 135})).unwrap();
                                 log(&mut log_file, startup_time, "Asking for card data".to_string());
@@ -403,11 +461,12 @@ fn main() {
                             ReadReply(payload) => {
                                 let Ok(ntag) = NTAG::from(payload) else {
                                     log(&mut log_file, startup_time, "Couldn't convert payload to NTAG".to_string());
+                                    if let Some(info) = lookup_card("", true) { let _ = tx2.send(info); }
                                     continue;
                                 };
                                 log(&mut log_file, startup_time, "Got NTAG".to_string());
-                                match ntag.records[0] {
-                                    NTAGPayload::Text {lang: _, ref txt} => {
+                                match ntag.records.first() {
+                                    Some(NTAGPayload::Text {lang: _, txt}) => {
                                         log(&mut log_file, startup_time, format!("got txt {txt}"));
                                         let info = txt.split_once(':');
                                         if info == None {
@@ -423,8 +482,14 @@ fn main() {
                                             break; // async task has ended
                                         }
                                     }
-                                    _ => {}
+                                    _ => {
+                                        if let Some(info) = lookup_card("", true) { let _ = tx2.send(info); }
+                                    }
                                 }
+                            }
+                            OperationError { .. } => {
+                                // Not a readable NTAG (e.g. an ORCA/DESFire card): use the default entry.
+                                if let Some(info) = lookup_card("", true) { let _ = tx2.send(info); }
                             }
                             _ => {}
                         }
@@ -439,10 +504,12 @@ fn main() {
     slint::spawn_local(async move {
         while let Some((stop_name, stop_ids)) = rx.recv().await {
             task_state.main_ui.set_show_loading_screen(true);
+            task_state.main_ui.set_show_logo(false);
             task_state.main_ui.set_stop_name(
                 format!("Loading {stop_name}...").into()
             );
             *task_state.stop_ids.borrow_mut() = stop_ids;
+            task_state.active_until.set(Some(Instant::now() + active_duration()));
 
             fetch_arrivals(&task_state).await;
             task_state.main_ui.set_stop_name(stop_name.into());
@@ -453,6 +520,32 @@ fn main() {
     .unwrap();
 
     state.main_ui.run().unwrap();
+}
+
+#[allow(dead_code)]
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect()
+}
+
+/// cards.txt lines: `<UID hex or *>=Display Name:stop_id stop_id ...`, `#` comments.
+/// Re-read on every tap so it can be edited live. `*` matches any card that is
+/// not a configured NTAG text sticker. With `substring`, a UID may appear anywhere in `key`.
+#[allow(dead_code)]
+fn lookup_card(key: &str, substring: bool) -> Option<(String, Vec<String>)> {
+    let path = std::env::var("BOARD_CARDS").unwrap_or("/init/efad/mp_sd/cards.txt".into());
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut wildcard = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((name, stops)) = v.split_once(':') else { continue };
+        let k = k.trim().to_uppercase().replace([' ', ':'], "");
+        let info = (name.trim().to_string(), stops.split_whitespace().map(str::to_owned).collect());
+        if k == "*" { wildcard = Some(info); continue; }
+        if k == key || (substring && key.contains(&k)) { return Some(info); }
+    }
+    if substring { wildcard } else { None }
 }
 
 fn get_readable_text_color(r: u8, g: u8, b: u8) -> (u8, u8, u8) {

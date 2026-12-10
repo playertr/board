@@ -141,13 +141,13 @@ pub async fn fetch_arrivals(stop_id: &str) -> Result<(Vec<Arrival>, i64), reqwes
     Ok((arrivals, clock_offset))
 }
 
-/// `fetch_arrivals` with up to 3 attempts (500 ms delay between retries).
+/// `fetch_arrivals` with up to 5 attempts, backing off 1-4 s (rides out OBA 429 rate limits).
 pub async fn fetch_with_retry(stop_id: &str) -> Result<(Vec<Arrival>, i64), reqwest::Error> {
-    for attempt in 0..3 {
+    for attempt in 0..5u64 {
         match fetch_arrivals(stop_id).await {
             Ok(result) => return Ok(result),
-            Err(_) if attempt < 2 => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+            Err(_) if attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(1000 * (attempt + 1))).await;
             }
             Err(e) => return Err(e),
         }
