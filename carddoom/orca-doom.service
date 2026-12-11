@@ -1,0 +1,13 @@
+[Unit]
+Description=Card-controlled Doom (Freedoom)
+Conflicts=orca-board.service
+After=orca-board.service
+RequiresMountsFor=/init
+
+[Service]
+WorkingDirectory=/init/orca/doom
+Environment=HOME=/init/orca/doom
+EnvironmentFile=-/init/orca/doom/doom.env
+ExecStart=/init/orca/doom/carddoom -iwad /init/orca/doom/freedoom1.wad
+ExecStopPost=/bin/systemctl --no-block start orca-board.service
+Restart=no

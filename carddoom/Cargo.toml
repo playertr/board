@@ -1,0 +1,17 @@
+[package]
+name = "carddoom"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Freedoom on a PROXmobil3, controlled by how long a card is held on the NFC reader"
+
+[dependencies]
+feigctrl = { git = "https://github.com/benorei/feigctrl.git" }
+libc = "0.2"
+font8x8 = "0.3"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 2

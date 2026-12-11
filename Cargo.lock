@@ -4687,8 +4687,6 @@ dependencies = [
 [[package]]
 name = "slint-backend-linuxfb"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83053b952b980c689120c3d70fed3f0b190f12737d715e6645542b564a6d8a20"
 dependencies = [
  "bindgen",
  "bytemuck",

@@ -38,6 +38,8 @@ export struct ArrivalData {
     linebullet_img: image,
 }
 
+export struct ArcSeg { img: image, x: length, y: length, on: bool }
+
 export component MainUI inherits Window {
     title: "Departures Board";
     default-font-family: "Berthold Akzidenz Grotesk";
@@ -46,6 +48,7 @@ export component MainUI inherits Window {
     in-out property <string> stop_name;
     in-out property <bool> show_loading_screen;
     in-out property <bool> show_logo;
+    in-out property <[ArcSeg]> doom_segs;
 
     background: black;
     width: 800px;
@@ -200,6 +203,16 @@ export component MainUI inherits Window {
             }
         }
     }
+
+    // Doom easter egg: an arc fills over the current screen while a card is held. It is made of
+    // small pre-rendered segments, each with its own on flag, so a step repaints only the one
+    // segment that changed (a shared counter would dirty, and redraw, the whole ring every step).
+    for seg in doom_segs: Image {
+        x: seg.x;
+        y: seg.y;
+        source: seg.img;
+        visible: seg.on;
+    }
 }
 }
 
@@ -304,6 +317,15 @@ fn main() {
 
     let arrivals_model = Rc::new(VecModel::<ArrivalData>::default());
     let main_ui = MainUI::new().unwrap();
+    if std::env::var("BOARD_DOOM_AFTER_S").is_ok() {
+        // Ring of 400 px centred on the 800x480 screen.
+        let segs: Vec<ArcSeg> = DoomRing::new(400)
+            .segments(DOOM_SEGS)
+            .into_iter()
+            .map(|(buf, x, y)| ArcSeg { img: slint::Image::from_rgba8(buf), x: (200 + x) as f32, y: (40 + y) as f32, on: false })
+            .collect();
+        main_ui.set_doom_segs(Rc::new(VecModel::from(segs)).into());
+    }
     main_ui.set_arrivals(arrivals_model.clone().into());
 
     let state = Rc::new(State {
@@ -373,7 +395,9 @@ fn main() {
     // Fetch stop information from QR reader or command line
     let (tx, mut rx) = mpsc::unbounded_channel();
     let tx3 = tx.clone();
-    thread::spawn(move || {
+    // BOARD_QR=0 disables the QR/barcode scanner (and doesn't open its serial port).
+    let qr_enabled = std::env::var("BOARD_QR").map(|v| v != "0").unwrap_or(true);
+    if qr_enabled { thread::spawn(move || {
         #[cfg(feature = "proxmobil3")]
         let scanner = File::open("/dev/ttyUSB0").expect("Couldn't open file");
 
@@ -401,18 +425,63 @@ fn main() {
                 break; // async task has ended
             }
         }
-    });
+    }); }
 
     // NFC reader - only on pm3
     #[cfg(feature = "proxmobil3")]
+    let ui_weak = state.main_ui.as_weak();
+    #[cfg(feature = "proxmobil3")]
     thread::spawn(move || {
         use feigctrl::Feig;
-        use feigctrl::{Message::{UltralightCommand, ProxCardFunction, Status}, MessageReply::{UltralightReply, Heartbeat, UnhandledCard, DESFireRead}};
+        use feigctrl::{Message::{UltralightCommand, ProxCardFunction, Status}, MessageReply::{UltralightReply, Heartbeat, UnhandledCard, DESFireRead, DESFireCardRemoved, EMVStatus}};
         use feigctrl::ULSubcommand::{Read};
-        use feigctrl::ULSubcommandReply::{CardEnteredField, ReadReply, OperationError};
+        use feigctrl::ULSubcommandReply::{CardEnteredField, CardLeftField, ReadReply, OperationError};
         use feigctrl::{NTAG, NTAGPayload};
         log(&mut log_file, startup_time, "Begin NFC thread".to_string());
-        
+
+        // Optional easter egg: hold a card for BOARD_DOOM_AFTER_S seconds and an arc starts filling
+        // over the screen; once it is a full circle (BOARD_DOOM_FILL_S more seconds) orca-doom.service
+        // (card-controlled Doom) starts, which stops this app until Doom exits. Lifting cancels.
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static HELD_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = move || startup_time.elapsed().as_millis() as u64 + 1;
+        let secs = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok()).map(|s| (s * 1000.0) as u64);
+        if let Some(after_ms) = secs("BOARD_DOOM_AFTER_S") {
+            let fill_ms = secs("BOARD_DOOM_FILL_S").unwrap_or(5000).max(1);
+            let ui = ui_weak.clone();
+            thread::spawn(move || {
+                let mut shown: Option<u32> = None; // segments currently filled
+                loop {
+                    thread::sleep(Duration::from_millis(40));
+                    let since = HELD_SINCE_MS.load(Relaxed);
+                    let held = if since == 0 { 0 } else { now_ms().saturating_sub(since) };
+                    if since == 0 || held < after_ms {
+                        if shown.take().is_some() {
+                            let _ = ui.upgrade_in_event_loop(|ui| set_arc(&ui, 0));
+                        }
+                        continue;
+                    }
+                    let p = (((held - after_ms) * DOOM_SEGS as u64) / fill_ms).min(DOOM_SEGS as u64) as u32;
+                    if shown != Some(p) {
+                        let _ = ui.upgrade_in_event_loop(move |ui| set_arc(&ui, p as usize));
+                        shown = Some(p);
+                    }
+                    if p >= DOOM_SEGS as u32 {
+                        HELD_SINCE_MS.store(0, Relaxed);
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["--no-block", "start", "orca-doom.service"])
+                            .status();
+                        thread::sleep(Duration::from_secs(3));
+                        // Normally this app has been stopped by now; if not, clear the overlay.
+                        shown = None;
+                        let _ = ui.upgrade_in_event_loop(|ui| set_arc(&ui, 0));
+                    }
+                }
+            });
+        }
+        let card_on = move || { let _ = HELD_SINCE_MS.compare_exchange(0, now_ms(), Relaxed, Relaxed); };
+        let card_off = || HELD_SINCE_MS.store(0, Relaxed);
+
         loop {
             let mut nfc = Feig::new().expect("Couldn't set up NFC reader");
 
@@ -432,6 +501,7 @@ fn main() {
                 }
                 match res {
                     UnhandledCard(_, ref data) | DESFireRead(ref data) => {
+                        card_on();
                         // ORCA (DESFire) cards land here. Match configured UIDs anywhere in the payload.
                         let h = hex(data);
                         log(&mut log_file, startup_time, format!("card payload hex {h}"));
@@ -440,6 +510,10 @@ fn main() {
                             let _ = tx2.send(info);
                         }
                     }
+                    DESFireCardRemoved() => card_off(),
+                    // ORCA (DESFire) removal shows up as an EMV status update with 0x15 at byte 11.
+                    EMVStatus(ref d) if d.get(11) == Some(&0x15) => card_off(),
+                    UltralightReply(CardLeftField) => card_off(),
                     Heartbeat(_) => {
                         // Keeps reader alive
                         nfc.send(Status).ok().unwrap();
@@ -447,6 +521,7 @@ fn main() {
                     UltralightReply(reply) => {
                         match reply {
                             CardEnteredField(ref uid) => {
+                                card_on();
                                 let h = hex(uid);
                                 log(&mut log_file, startup_time, format!("card uid {h}"));
                                 if let Some(info) = lookup_card(&h, false) {
@@ -523,6 +598,70 @@ fn main() {
 }
 
 #[allow(dead_code)]
+/// Progress arc for the Doom easter egg: per-pixel angle/coverage precomputed once, so each
+/// frame is just a colour pick.
+const DOOM_SEGS: usize = 120;
+
+/// Show the first `filled` arc segments, touching only rows whose state changes.
+fn set_arc(ui: &MainUI, filled: usize) {
+    let m = ui.get_doom_segs();
+    for i in 0..m.row_count() {
+        if let Some(mut r) = m.row_data(i) {
+            if r.on != (i < filled) {
+                r.on = i < filled;
+                m.set_row_data(i, r);
+            }
+        }
+    }
+}
+
+struct DoomRing { size: u32, px: Vec<(f32, f32)> }
+
+impl DoomRing {
+    fn new(size: u32) -> Self {
+        let (c, r, half) = (size as f32 / 2.0, size as f32 / 2.0 - 12.0, 9.0);
+        let mut px = Vec::with_capacity((size * size) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let d = (dx * dx + dy * dy).sqrt();
+                let cover = (half + 0.5 - (d - r).abs()).clamp(0.0, 1.0);
+                // 0 at 12 o'clock, increasing clockwise, in [0, 1)
+                let a = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0);
+                px.push((a, cover));
+            }
+        }
+        DoomRing { size, px }
+    }
+
+    /// Split the ring into `n` equal arc pieces, each cropped to its bounding box.
+    /// Returns (pixels, x, y) relative to the ring's top-left corner.
+    fn segments(&self, n: usize) -> Vec<(slint::SharedPixelBuffer<slint::Rgba8Pixel>, u32, u32)> {
+        let sz = self.size as usize;
+        (0..n)
+            .map(|k| {
+                let inside = |i: usize| {
+                    let (a, cover) = self.px[i];
+                    cover > 0.0 && ((a * n as f32) as usize).min(n - 1) == k
+                };
+                let (mut x0, mut y0, mut x1, mut y1) = (sz, sz, 0, 0);
+                for i in (0..sz * sz).filter(|&i| inside(i)) {
+                    let (x, y) = (i % sz, i / sz);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+                let (w, h) = (x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+                let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w as u32, h as u32);
+                for (j, o) in buf.make_mut_slice().iter_mut().enumerate() {
+                    let i = (y0 + j / w) * sz + x0 + j % w;
+                    let al = if inside(i) { (self.px[i].1 * 255.0) as u8 } else { 0 };
+                    *o = slint::Rgba8Pixel { r: 0xE8, g: 0x6A, b: 0x10, a: al };
+                }
+                (buf, x0 as u32, y0 as u32)
+            })
+            .collect()
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
 }

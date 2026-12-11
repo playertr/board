@@ -183,3 +183,16 @@ Other changes:
 - An empty NTAG no longer panics the NFC thread.
 - On the PM3, launch with `systemd-run` (not `nohup`/`setsid` from an SSH session),
   because sshd runs per-connection units that kill leftover processes.
+- `BOARD_QR=0` skips the QR/barcode scanner thread.
+
+### Doom easter egg (optional)
+
+Set `BOARD_DOOM_AFTER_S` (e.g. `3`) to enable it. Holding a card on the reader that long
+starts an orange arc filling over the screen; once it closes (`BOARD_DOOM_FILL_S`, default `5`
+seconds later) the board runs `systemctl --no-block start orca-doom.service`, which stops the
+board and runs [`carddoom`](carddoom/README.md). Lifting the card early cancels. ORCA card
+removal is detected from the reader's EMV status message (byte 11 = `0x15`).
+
+`vendor/slint-backend-linuxfb` is a patched copy of the crates.io crate (MIT): it draws
+single-buffered into the visible framebuffer page, because page flips via
+`FBIOPUT_VSCREENINFO` flicker on the PM3's i.MX6. It is wired in with `[patch.crates-io]`.

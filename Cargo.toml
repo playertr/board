@@ -33,3 +33,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+# Local fix: pan the double buffer with FBIOPAN_DISPLAY instead of FBIOPUT_VSCREENINFO (flicker on i.MX).
+slint-backend-linuxfb = { path = "vendor/slint-backend-linuxfb" }
