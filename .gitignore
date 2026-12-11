@@ -8,3 +8,4 @@ systemd.md
 board
 board_macos
 log_board.txt
+!deploy/*.sh

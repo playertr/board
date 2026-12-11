@@ -196,3 +196,56 @@ removal is detected from the reader's EMV status message (byte 11 = `0x15`).
 `vendor/slint-backend-linuxfb` is a patched copy of the crates.io crate (MIT): it draws
 single-buffered into the visible framebuffer page, because page flips via
 `FBIOPUT_VSCREENINFO` flicker on the PM3's i.MX6. It is wired in with `[patch.crates-io]`.
+
+## Deploying on a PM3 (survives reboots, no USB stick)
+
+The files in [`deploy/`](deploy/) install the board on the PM3's internal storage:
+
+1. Build: `cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.28 --no-default-features --features proxmobil3`
+2. Copy `target/armv7-unknown-linux-gnueabihf/release/board` and everything in `deploy/` to
+   `/init/orca/` on the device (`/init` is writable ext4 and survives reboots).
+3. On the device, run `sh /init/orca/install.sh`. Then edit `/init/orca/board.env` (API key, time zone)
+   and `/init/orca/cards.txt`, and run `systemctl reboot`.
+
+What `install.sh` sets up:
+- **orca-board.service** runs the board from `/init/orca` with `board.env`, restarts it if it
+  exits, and stops the stock software first.
+- **The stock NxProx app (`nx.service`) is masked.** Without a USB stick it starts at boot
+  and takes over the screen and NFC reader. `init-abtproxy.service` is disabled.
+- **orca-clock.service** runs `clock_sync.sh`. The device has no NTP, so the script sets the clock from
+  a web server's HTTP `Date` header every hour. Set the display time zone with `TZ=` in `board.env`.
+- **orca-scanner.service** runs `scanner_off.sh` (see the scanner notes below).
+
+To update the board later: copy the new binary to `/init/orca/board`, then `systemctl restart orca-board`.
+Logs are in `/tmp/log_board.txt` and in `journalctl -u orca-board`.
+
+### PM3 quirks
+
+- **The root filesystem is read-only.** Run `mount -o remount,rw /` before editing `/etc`
+  (units, `/root/.ssh/authorized_keys`), and `mount -o remount,ro /` afterwards.
+- **SSH sessions kill their child processes.** sshd runs each connection as its own systemd unit,
+  so anything started with `nohup`/`setsid`/`&` dies when you log out. Use a service or
+  `systemd-run`. Reboot with `systemctl reboot`; a backgrounded `reboot` may be killed first.
+- **Barcode scanner lights.** The scanner is a Code CR8222 on `/dev/ttyUSB0` (FTDI, 115200 8N1) that
+  accepts text commands (an optional `\x16` prefix, ending in `\r`; it replies in XML). Out of the box it's in
+  Motion Detection mode, so the red light stays on and a blue bar flashes now and then. Trigger Mode
+  turns them off:
+  ```sh
+  stty -F /dev/ttyUSB0 115200 raw -echo
+  printf '\026CDOPGMD\r' > /dev/ttyUSB0   # query the mode; the reply is <CD><OP MD="1" />
+  printf '\026CDOPSMD0\r' > /dev/ttyUSB0  # Trigger Mode, saved to the scanner
+  printf '\026CDOPSMD1\r' > /dev/ttyUSB0  # back to Motion Detection
+  ```
+  `orca-scanner.service` re-applies Trigger Mode (not saved) at every boot, in case the scanner gets reset.
+  `BOARD_QR=0` only stops the board from reading the scanner. It doesn't turn the lights off.
+- **Never run `NxExe prox2 barcode`.** It does turn the scanner off, but it also cuts power to
+  the whole device (screen, network). Only unplugging and replugging it brings it back.
+- **NFC reader (FEIG, `/dev/ttyS3`).** It needs a `Status` reply to every `Heartbeat`.
+  ORCA/DESFire cards show up as `UnhandledCard`. Lifting one off shows up as an `EMVStatus`
+  message with byte 11 = `0x15`, not as `DESFireCardRemoved`. NTAG stickers send
+  `CardEnteredField`/`CardLeftField`.
+- **Display.** `/dev/fb0` is 800x480 XRGB8888 with an 800x960 virtual size. See the
+  flicker note under the Doom section.
+- **BusyBox userland.** It has no `awk` or `ps -o`, and `od` and `timeout` take different options from the GNU versions.
+- **OneBusAway `TEST` key.** It works but often returns 429 errors. Request a real key from
+  `oba_api_key@soundtransit.org`.

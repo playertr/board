@@ -1,0 +1,10 @@
+[Unit]
+Description=Turn off barcode scanner lights (trigger mode)
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /init/orca/scanner_off.sh
+
+[Install]
+WantedBy=multi-user.target

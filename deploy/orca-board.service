@@ -1,0 +1,16 @@
+[Unit]
+Description=ORCA departure board
+RequiresMountsFor=/init
+After=network-online.target orca-clock.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/init/orca/board.env
+WorkingDirectory=/tmp
+ExecStartPre=-/bin/systemctl stop nx.service init-abtproxy.service
+ExecStart=/init/orca/board
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

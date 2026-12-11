@@ -1,0 +1,4 @@
+# <card UID hex, or * for any card>=Name on screen:stop_id stop_id ...
+# Tap a card and check /tmp/log_board.txt ("card uid" / "card payload hex") to find its UID.
+# 04AABBCCDDEEFF=Westlake:40_1108 40_1121 1_26680
+*=Westlake:40_1108 40_1121 1_26680

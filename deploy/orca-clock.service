@@ -1,0 +1,13 @@
+[Unit]
+Description=Set clock from HTTP Date header (no NTP on this device)
+RequiresMountsFor=/init
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/bin/sh /init/orca/clock_sync.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
